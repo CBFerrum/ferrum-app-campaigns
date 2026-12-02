@@ -32,12 +32,14 @@
        description: "A purchase counts for the last email touch of its person within this many days before it (last touch: one email gets each purchase, so two campaigns never both count it)"}
     - {name: attribution_touch, type: select, options: [Clicks, Clicks and Opens], default: Clicks,
        description: "What is a touch: a click on a link, or also an open (automatic opens never count)"}
+  agent: {money: false, decides: [postal_address, hourly_limit, soft_bounce_limit, pause_complaint_percent, pause_bounce_percent, pause_after_sent, frequency_cap, frequency_days, double_opt_in, reconfirm_subject, reconfirm_content, seed_list], sends: false}
   actions:
     - name: rotate_webhook_secret
       label: New Webhook Secret
       permission: write
       confirm: "A new secret is created and webhooks signed with the previous one are refused. Continue?"
       contract:
+        agent: {money: false, destructive: false, decides: true}
         effect: transactional_action
         completion: "A new webhook secret is stored; webhooks signed with the previous one are refused from now on"
         returns: {type: object, properties: {secret: {type: string}, path: {type: string}, url: {type: string}, note: {type: string}}}
@@ -78,6 +80,7 @@
     - {name: record_id, type: data, label: Linked Record}
     - {name: soft_bounce_count, type: int, read_only: true, no_copy: true}
     - {name: confirmation_sent_at, type: datetime, read_only: true, hidden: true, no_copy: true}
+  agent: {money: false, decides: [consent_status], sends: false}
   indexes: [[record_entity, record_id]]
   form:
     - {label: Contact, fields: [email, phone, time_zone, first_name, last_name, full_name, source]}
@@ -99,6 +102,7 @@
     - {name: reason, type: select, options: [Manual, Unsubscribed, Hard Bounce, Soft Bounces, Complaint], default: Manual, required: true, in_list: true, in_filter: true}
     - {name: source, type: data, read_only: true, in_list: true, description: "Where it came from: a campaign, a journey, the bounce webhook or a person"}
     - {name: note, type: text}
+  agent: {money: false, decides: true, sends: false}
   list: {columns: [email, reason, source], sort: email asc}
 
 - name: MarketingTopic
@@ -116,6 +120,7 @@
        description: "Everyone is in it until they untick it (contacts that existed before the topic too); off: only those who ticked it or joined it through a signup form"}
     - {name: enabled, type: check, default: true, in_list: true, description: "Shown on the preference page and chosen by campaigns and journeys"}
     - {name: sort_order, type: int, default: 0, description: "Order on the preference page"}
+  agent: {money: false, decides: false, sends: false}
   actions:
     # Another app's one composed message to named people, sent once under this topic (Intranet's newsletter).
     - name: send_issue
@@ -128,6 +133,7 @@
         - {name: body, label: Text, type: text, required: true, description: "Plain text or Markdown paragraphs, shown escaped"}
         - {name: recipients, label: Addresses, type: text, required: true, description: "At most 5000 addresses, one a line"}
       contract:
+        agent: {money: false, destructive: false, decides: true}
         effect: external_effect
         unknown_outcome: reconcile
         completion: "A campaign to the addresses that are contacts and may be mailed under this topic is scheduled, once for this topic and reference; the others are counted as skipped. Campaigns sends it within its limits with its unsubscribe link and its recipient records say what became of each"
@@ -151,6 +157,7 @@
     - {name: method, type: select, options: [Staff, Preference Page, Unsubscribe Link, Signup Form, Confirmation, Import], read_only: true, no_copy: true, in_filter: true,
        description: "How the choice was made"}
     - {name: source, type: data, read_only: true, no_copy: true, description: "Where: the email the page was reached from, the form, or the person who recorded it"}
+  agent: {money: false, decides: [status], sends: false}
   unique: [[contact, topic]]
   list: {columns: [email, topic, status, changed_at, method], sort: changed_at desc}
 
@@ -208,6 +215,7 @@
     - {name: contact_count, type: int, read_only: true, no_copy: true, in_list: true}
     - {name: mailable_count, type: int, read_only: true, no_copy: true, in_list: true, description: "Of those, subscribed and not suppressed"}
     - {name: counted_at, type: datetime, read_only: true, no_copy: true}
+  agent: {money: false, decides: false, sends: false}
   actions:
     # Counts what is in the segment now and stores nothing, so a reader may press it. Refresh works the membership out
     # again and stores it with the counts.
@@ -223,6 +231,7 @@
       label: Refresh
       permission: write
       contract:
+        agent: {money: false, destructive: false, decides: false}
         effect: transactional_action
         completion: The membership is worked out again and the counts are saved
         returns: {type: object, properties: {entered: {type: integer}, left: {type: integer}, contact_count: {type: integer}, mailable_count: {type: integer}, counted_at: {type: string}}}
@@ -253,6 +262,7 @@
     - {name: occurred_at, type: datetime, read_only: true, in_list: true}
     - {name: outcome, type: select, options: [Applied, Ignored], read_only: true, in_list: true, in_filter: true}
     - {name: recipient, type: link, to: CampaignRecipient, on_delete: set_null, read_only: true}
+  agent: {money: false, decides: false, sends: false}
   list: {columns: [occurred_at, email, kind, outcome], sort: created_at desc}
 
 - name: AudienceImport
@@ -272,11 +282,13 @@
     - {name: existing_count, type: int, label: Already Contacts, read_only: true, no_copy: true}
     - {name: unsubscribed_count, type: int, label: Opt-outs Recorded, read_only: true, no_copy: true}
     - {name: invalid_count, type: int, label: Skipped (No Valid Email), read_only: true, no_copy: true}
+  agent: {money: false, decides: false, sends: false}
   actions:
     - name: run_import
       label: Run Import
       permission: write
       contract:
+        agent: {money: false, destructive: false, decides: false}
         effect: transactional_action
         completion: "Each address of the source that is not a contact yet is one now, opt-outs recorded as unsubscribed, and the counts say how many of each"
         returns: {type: object, properties: {status: {type: string}, created_count: {type: integer}, existing_count: {type: integer}, unsubscribed_count: {type: integer}, invalid_count: {type: integer}}}
@@ -303,6 +315,7 @@
     - {name: confirmed_url, type: url, description: "Shown after confirming; blank = a built-in page"}
     - {name: submission_count, type: int, read_only: true, no_copy: true, in_list: true}
     - {name: confirmed_count, type: int, read_only: true, no_copy: true, in_list: true}
+  agent: {money: false, decides: false, sends: false}
   list: {columns: [form_name, enabled, email_group, submission_count, confirmed_count], sort: form_name asc}
 
 - name: SendingDomain
@@ -324,11 +337,13 @@
     - {name: warmup_first_day, type: int, default: 50, min: 1, max: 1000000, label: Emails On The First Day}
     - {name: warmup_growth_percent, type: int, default: 50, min: 1, max: 400, label: Daily Growth (%)}
     - {name: warmup_days, type: int, default: 30, min: 1, max: 365, label: Warm-up Days, description: "After these days the domain has no daily limit of its own"}
+  agent: {money: false, decides: false, sends: false}
   actions:
     - name: check
       label: Check DNS
       permission: write
       contract:
+        agent: {money: false, destructive: false, decides: false}
         effect: transactional_action
         completion: "The domain's DNS records were read through the Mail app and the verdict is saved on the domain"
         returns: {type: object, properties: {check_status: {type: string}}}

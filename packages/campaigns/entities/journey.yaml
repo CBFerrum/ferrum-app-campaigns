@@ -78,12 +78,14 @@
     - {name: exited_count, type: int, label: Exited, read_only: true, no_copy: true}
     - {name: attributed_orders, type: int, read_only: true, no_copy: true, description: "Purchases whose last touch was one of this journey's emails"}
     - {name: attributed_revenue, type: decimal, read_only: true, no_copy: true}
+  agent: {money: false, decides: false, sends: false}
   actions:
     - name: activate
       label: Activate
       permission: write
       condition: "doc.status == 'Draft' || doc.status == 'Paused'"
       contract:
+        agent: {money: false, destructive: false, decides: true}
         effect: transactional_action
         completion: "The journey is Active: contacts enter on its trigger and move through its steps at the next upkeep round"
         returns: {type: object, properties: {status: {type: string}}}
@@ -92,6 +94,7 @@
       permission: write
       condition: "doc.status == 'Active'"
       contract:
+        agent: {money: false, destructive: false, decides: false}
         effect: transactional_action
         completion: "The journey is Paused: nobody enters and nobody moves until it is activated again; whoever is in it stays"
         returns: {type: object, properties: {status: {type: string}}}
@@ -101,6 +104,7 @@
       condition: "doc.status == 'Active' || doc.status == 'Paused'"
       confirm: "Contacts still in the journey leave it and it cannot be restarted. Continue?"
       contract:
+        agent: {money: false, destructive: true, decides: false}
         effect: transactional_action
         completion: "The journey is Stopped for good and every contact still in it has left it"
         returns: {type: object, properties: {status: {type: string}}}
@@ -138,6 +142,7 @@
     - {name: trigger_entity, type: data, read_only: true, description: "Record Event: the record that started it"}
     - {name: trigger_record, type: data, read_only: true}
     - {name: step_started_at, type: datetime, read_only: true, hidden: true}
+  agent: {money: false, decides: false, sends: false}
   unique: [[journey, contact, trigger_key]]
   indexes: [[status, next_run_at]]
   actions:
@@ -146,6 +151,7 @@
       permission: write
       condition: "doc.status == 'Active'"
       contract:
+        agent: {money: false, destructive: false, decides: false}
         effect: transactional_action
         completion: "The contact has left this journey and is not moved again"
         returns: {type: object, properties: {status: {type: string}, exit_reason: {type: string}, finished_at: {type: string}}}
