@@ -1,5 +1,5 @@
 package: campaigns
-version: 0.1.1
+version: 0.1.2
 label: Campaigns
 description: Email marketing - contacts with consent, segments, campaigns with A/B tests, automated journeys, open and click tracking, bounces, suppression list and double opt-in signup forms.
 depends: [core, comms]
