@@ -80,6 +80,7 @@
     - {name: record_id, type: data, label: Linked Record}
     - {name: soft_bounce_count, type: int, read_only: true, no_copy: true}
     - {name: confirmation_sent_at, type: datetime, read_only: true, hidden: true, no_copy: true}
+    - {name: address_confirmed_at, type: datetime, read_only: true, hidden: true, no_copy: true, description: "When this address answered Campaigns' own confirmation mail (double opt-in)"}
   agent: {money: false, decides: [consent_status], sends: false}
   indexes: [[record_entity, record_id]]
   form:

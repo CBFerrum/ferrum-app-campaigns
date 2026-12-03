@@ -7,7 +7,7 @@
 
 <br>
 
-[![Version](https://img.shields.io/badge/version-0.9.0-a63089?style=flat-square)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-0.9.1-a63089?style=flat-square)](CHANGELOG.md)
 [![Licence: AGPL-3.0](https://img.shields.io/badge/licence-AGPL--3.0-blue?style=flat-square)](LICENSE)
 [![Ferrum platform](https://img.shields.io/badge/runs%20on-Ferrum-2f5bea?style=flat-square)](https://github.com/CBFerrum/Ferrum)
 ![Rust](https://img.shields.io/badge/Rust-server-b7410e?style=flat-square&logo=rust)
@@ -39,7 +39,7 @@ and its revenue figures copied out.
 
 | | |
 |---|---|
-| **Version** | 0.9.0 (package `campaigns` 0.1.3, `campaigns_crm` 0.2.0) |
+| **Version** | 0.9.1 (package `campaigns` 0.1.4, `campaigns_crm` 0.2.0) |
 | **Kind** | Its own interface at `/campaigns/` (campaigns, results, audiences, imports) plus Ferrum's standard lists and forms for every other record |
 | **What it adds** | 18 entities (13 records and 5 line tables), 2 roles, 6 reports, 1 menu with 19 entries, 2 create shortcuts, 1 assistant guide |
 | **Depends on** | Ferrum platform `>=0.4.0, <0.5`; the Mail app (comms `>=0.27.0, <0.28`) |
@@ -389,6 +389,10 @@ Notes. 🟡 for a leader means a higher plan, an add-on, a partner, or only part
 - [ ] Ad audience sync (Meta and Google).
 - [ ] Address validation at import (MX, disposable, role addresses).
 - [ ] Web push, mobile push and in-app messages.
+
+## Known limits
+
+- A journey that an event outside started (a form, an order, a record someone typed an address into) mails only an address that proved itself: it answered a code the platform sent, or this app's own double opt-in confirmation; otherwise the step is Skipped ("this address has not proved itself"). Campaigns to a segment, and journeys a person or a schedule enrols into, are not asked; text and chat steps are not asked.
 
 ## 🚀 Install
 

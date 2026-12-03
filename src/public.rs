@@ -564,6 +564,8 @@ async fn confirm(k: &Kernel, req: &SiteRequest, token: &str, confirmed: bool) ->
         k.update_tx(&sys, &mut tx, "MarketingContact", cid, patch, None).await?;
         changed = true;
     }
+    // The address answered our own mail: it has proved itself (the first confirmation stands).
+    mark_proven(k, &sys, &mut tx, tenant, cid).await?;
     // Their own confirmed opt-in lifts automatic suppressions (manual blocks stay).
     contact::lift(&mut tx, tenant, &email).await?;
     if let Some(g) = id(&f, "email_group") {
@@ -623,6 +625,19 @@ async fn confirm(k: &Kernel, req: &SiteRequest, token: &str, confirmed: bool) ->
 }
 
 /// The link a re-subscribing person confirms from their mail: only now does the status change.
+/// The address answered Campaigns' own confirmation mail: it has proved itself (the first confirmation stands).
+async fn mark_proven(k: &Kernel, sys: &Ctx, tx: &mut Tx, tenant: Uuid, contact: Uuid) -> Result<()> {
+    let unset: bool = sqlx::query_scalar("select address_confirmed_at is null from e_marketing_contact where tenant_id = $1 and id = $2")
+        .bind(tenant)
+        .bind(contact)
+        .fetch_one(&mut **tx)
+        .await?;
+    if unset {
+        k.set_values_tx(sys, tx, "MarketingContact", contact, values([("address_confirmed_at", json!(util::ts(util::now())))])).await?;
+    }
+    Ok(())
+}
+
 async fn reconfirm(k: &Kernel, req: &SiteRequest, token: &str, confirmed: bool) -> Result<SiteResponse> {
     let tenant = req.tenant;
     let key = util::signing_key(k, tenant).await?;
@@ -664,6 +679,7 @@ async fn reconfirm(k: &Kernel, req: &SiteRequest, token: &str, confirmed: bool) 
             .execute(&mut *tx)
             .await?;
     }
+    mark_proven(k, &sys, &mut tx, tenant, cid).await?;
     if consent != "Complained" && !k.may_contact_for(&mut tx, tenant, &email, ferrum_kernel::retention::Purpose::Marketing).await? {
         k.record_consent_tx(&mut tx, &sys, &email, ferrum_kernel::retention::Purpose::Marketing, true, &format!("Campaigns: {source}")).await?;
     }

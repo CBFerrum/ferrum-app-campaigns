@@ -33,6 +33,7 @@ async fn scenario() {
     designs(&t, &mgr).await;
     one_issue(&t, &mgr).await;
     the_funnel_says_who_is_in_each_step(&t, &mgr).await;
+    proven_addresses(&t, &mgr).await;
     told_to_crm(&t, &mgr).await;
 }
 
@@ -936,6 +937,80 @@ async fn open_of(t: &T, recipient: Uuid) -> String {
     let mut mac = Hmac::<Sha256>::new_from_slice(&t.key().await).unwrap();
     mac.update(format!("open:{recipient}").as_bytes());
     format!("/o/{}.{}.gif", recipient.simple(), hex::encode(&mac.finalize().into_bytes()[..16]))
+}
+
+/// CMP-T4: a journey an outside event started mails only an address that proved itself; a segment campaign is not asked.
+async fn proven_addresses(t: &T, mgr: &Ctx) {
+    // A made-up entity of the workspace's own: a person types an address into it, as a visitor's form would.
+    let signup = json!({"name": "XSignup", "label": "Signup", "kind": "master", "title_field": "title", "fields": [
+        {"name": "title", "type": "data", "required": true}, {"name": "email", "type": "email"}]});
+    let custom: ferrum_kernel::customize::NewCustomization =
+        serde_json::from_value(json!({"entity": "XSignup", "op": {"op": "define_entity", "entity": signup}})).unwrap();
+    t.k.batch_customizations(&t.admin, vec![custom], false).await.map_err(|(_, e)| e).expect("the signup entity");
+    let (admin, mgr) = (t.reload(&t.admin).await, t.reload(mgr).await);
+    for e in ["eve@typed.test", "gus@typed.test", "imp@typed.test"] {
+        t.insert(&mgr, "MarketingContact", json!({"email": e})).await;
+    }
+    let journey = uid(&t
+        .insert(
+            &mgr,
+            "MarketingJourney",
+            json!({"journey_name": "On signup", "trigger_type": "Record Event", "trigger_rule": 1,
+                   "event_rules": [{"label": "Signup", "entity_name": "XSignup", "event": "Created", "person_field": "email"}],
+                   "steps": [{"step_type": "Send Email", "subject": "Welcome", "content": "<p>Welcome</p>"}]}),
+        )
+        .await);
+    t.action(&mgr, "MarketingJourney", journey, "activate", json!({})).await;
+    let signed_up = |n: &str, email: &str| {
+        let (admin, title, email) = (admin.clone(), n.to_string(), email.to_string());
+        async move {
+            t.insert(&admin, "XSignup", json!({"title": title, "email": email})).await;
+            t.drain().await;
+            t.maint().await;
+        }
+    };
+    let recipient = |email: &str| {
+        let email = email.to_string();
+        async move { t.list("CampaignRecipient", json!({"journey": journey.to_string(), "email": email})).await }
+    };
+    let mails_to = |email: &str| {
+        let sql = format!("select count(*) from e_communication where tenant_id = $1 and recipients = '{email}' and subject = 'Welcome' and $2::uuid is null");
+        async move { t.scalar::<i64>(&sql, None).await }
+    };
+    // a_journey_never_mails_an_unproven_address
+    signed_up("Eve", "eve@typed.test").await;
+    let eve = recipient("eve@typed.test").await;
+    assert_eq!(eve.len(), 1, "{eve:?}");
+    assert_eq!(eve[0]["status"], json!("Skipped"), "{:?}", eve[0]);
+    assert_eq!(eve[0]["skip_reason"], json!("this address has not proved itself"));
+    assert!(eve[0]["communication"].is_null());
+    assert_eq!(mails_to("eve@typed.test").await, 0, "nothing was made for her");
+    // a_proven_address_is_mailed: the platform's own writers record it; the test sets it up
+    t.exec("insert into proven_address (tenant_id, address, how) select $1, 'gus@typed.test', 'code_sign_in' where $2::uuid is null", None).await;
+    signed_up("Gus", "gus@typed.test").await;
+    assert_eq!(mails_to("gus@typed.test").await, 1);
+    let gus = recipient("gus@typed.test").await;
+    assert!(gus[0]["status"] == json!("Queued") || gus[0]["status"] == json!("Sent"), "{gus:?}");
+    // a_confirmed_double_opt_in_is_mailed: a contact who answered the confirmation mail has proved the address
+    let form = uid(&t.insert(&mgr, "SubscriptionForm", json!({"form_name": "Typed"})).await);
+    t.site("POST", &format!("/subscribe/{form}"), "email=fay%40typed.test").await;
+    t.drain().await;
+    let html: String = t
+        .scalar("select content from e_communication where tenant_id = $1 and recipients = 'fay@typed.test' and subject = 'Please confirm your subscription' and $2::uuid is null", None)
+        .await;
+    let path = regex::Regex::new(r"/confirm/[A-Za-z0-9.]+").unwrap().find(&html).expect("a confirmation link").as_str().to_string();
+    t.site("GET", &path, "").await;
+    t.site("POST", &path, "").await;
+    let confirmed: bool = t
+        .scalar("select address_confirmed_at is not null from e_marketing_contact where tenant_id = $1 and email = 'fay@typed.test' and $2::uuid is null", None)
+        .await;
+    assert!(confirmed, "answering our own mail proves the address");
+    signed_up("Fay", "fay@typed.test").await;
+    assert_eq!(mails_to("fay@typed.test").await, 1, "no proven_address row, and mailed");
+    // a_segment_campaign_is_not_asked: its audience is the workspace's own
+    let aud = at_domain(t, &mgr, "typed.test").await;
+    let (_, to) = t.send(&mgr, campaign("To typed", &aud)).await;
+    assert!(to.contains(&"imp@typed.test".to_string()) && to.contains(&"eve@typed.test".to_string()), "an unproven imported contact is handed over: {to:?}");
 }
 
 /// campaigns-8: a lead's first open and first click reach CRM through CRM's operation, once.

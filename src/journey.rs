@@ -729,10 +729,23 @@ async fn advance(k: &Kernel, sys: &Ctx, enrollment: Uuid, cache: &Cache) -> Resu
                 if let Some((_, raw)) = &started_by {
                     extra.insert("record".into(), raw.clone());
                 }
+                // Mail that follows an event someone outside can cause goes only to an address that proved itself: it answered
+                // a code the platform sent, or answered this app's own confirmation (double opt-in).
+                let proven = started_by.is_none()
+                    || k.address_proven(&mut tx, tenant, &email).await?
+                    || sqlx::query_scalar::<_, bool>("select address_confirmed_at is not null from e_marketing_contact where tenant_id = $1 and id = $2")
+                        .bind(tenant)
+                        .bind(contact_id)
+                        .fetch_one(&mut *tx)
+                        .await?;
                 let domain = crate::deliverability::domain_of(k, sys, &mut tx, id(jdoc, "email_account")).await?;
-                match campaign::hand_over(k, sys, &mut tx, id(jdoc, "email_account"), &email, &d, &view, &extra, recipient, links, contact_id, reach.purpose())
-                    .await
-                {
+                let outcome = if proven {
+                    campaign::hand_over(k, sys, &mut tx, id(jdoc, "email_account"), &email, &d, &view, &extra, recipient, links, contact_id, reach.purpose())
+                        .await
+                } else {
+                    Ok(Handover::Skipped("this address has not proved itself"))
+                };
+                match outcome {
                     Ok(Handover::Queued(comm)) => {
                         sqlx::query("update e_campaign_recipient set communication = $3, sending_domain = $4 where tenant_id = $1 and id = $2")
                             .bind(tenant)

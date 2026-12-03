@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.9.1
+
+A journey that an outside event started mails only an address that proved itself (CMP-T4): one that answered a code the platform sent (`Kernel::address_proven`) or this app's own double opt-in confirmation (`address_confirmed_at` on the contact, set once). Others are Skipped with "this address has not proved itself". Campaigns to segments and journeys a person or a schedule enrols into are not asked. Package `campaigns` 0.1.4 (one nullable hidden field).
+
 ## 0.9.0
 
 Campaigns sends through Mail's operation and hears the outcome; it no longer reads Mail's mail or account tables. Needs Mail (`comms`) 0.14.0. Package `campaigns` 0.1.3 (two nullable hidden fields on a recipient, no backfill: a recipient Queued across the upgrade is settled by the event when its mail goes).
