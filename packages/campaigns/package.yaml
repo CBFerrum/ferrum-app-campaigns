@@ -1,5 +1,5 @@
 package: campaigns
-version: 0.1.1
+version: 0.1.2
 label: Campaigns
 description: Email marketing - contacts with consent, segments, campaigns with A/B tests, automated journeys, open and click tracking, bounces, suppression list and double opt-in signup forms.
 depends: [core, comms]
@@ -127,3 +127,7 @@ connections:
             message_id: /msys/message_event/message_id
             reason: /msys/message_event/raw_reason
 export_tables: [campaigns_issue, campaigns_link, campaigns_click, campaigns_contact_change, campaigns_journey_member, campaigns_journey_log, campaigns_journey_event, campaigns_segment_member, campaigns_segment_change, campaigns_attribution]
+
+# What each of this package's own tables is, for agents. None moves money: the attribution table keeps what an order was
+# worth to a campaign, not a payment (and has no currency column of its own).
+plain_tables: [campaigns_link, campaigns_click, campaigns_attribution, campaigns_contact_change, campaigns_journey_member, campaigns_journey_log, campaigns_journey_event, campaigns_segment_member, campaigns_segment_change, campaigns_webhook_event, campaigns_issue]

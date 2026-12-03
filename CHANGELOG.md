@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.8.1
+
+The app now says what an agent's calls are (AG-4). A campaign and each of its recipient records are marked as mail that leaves the installation (submitting a campaign, creating a recipient); sending an issue, resuming a paused campaign, activating a journey, rotating the webhook secret, and changes to consent, suppression, topic subscriptions, sending limits and deliverability overrides stay a person's decision; stopping a campaign is destructive. The app's tables are listed as plain. Package `campaigns` 0.1.2. No code or database change.
+
 ## 0.8.0
 
 Same platform and Mail as 0.7.0. Package `campaigns` 0.1.1 (new fields and one action; nullable, no backfill).
