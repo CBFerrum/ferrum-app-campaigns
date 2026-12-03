@@ -305,7 +305,8 @@ async fn ask_again(k: &Kernel, sys: &Ctx, tx: &mut Tx, contact: Uuid, email: &st
         let html = crate::render::render_html(&content, &ctx)?;
         let subject = crate::render::render_line(settings.reconfirm_subject.as_deref().unwrap_or("Please confirm you want our emails again"), &ctx)?;
         let composed = crate::send::Composed { subject, text: format!("{}\n\nConfirm: {url}\n", crate::send::html_text(&html)), html, unsubscribe: None };
-        crate::send::queue(k, sys, tx, None, email, &composed, ("MarketingContact", contact), crate::send::Kind::Transactional).await?;
+        let key = format!("confirm:{contact}:{}", Uuid::now_v7());
+        crate::send::queue(k, sys, tx, None, email, &composed, ("MarketingContact", contact), crate::send::Kind::Transactional, &key).await?;
         k.set_values_tx(sys, tx, "MarketingContact", contact, values([("confirmation_sent_at", json!(util::ts(util::now())))])).await?;
     }
     Ok(util::page(200, "Check your inbox", "<p>We sent you an email: you take our emails again when you confirm it. Until then nothing changes.</p>"))

@@ -170,7 +170,7 @@ pub async fn audience(hc: &mut HookCtx<'_>, doc: &Doc) -> Result<Value> {
     // Whether it could go out now, and what each version of the email will be.
     let base = util::site_base(hc.tx, tenant).await?;
     let postal_address = util::settings(hc.tx, tenant).await?.postal_address.is_some();
-    let account = send::check_account(hc.kernel, hc.tx, tenant, id(doc, "email_account")).await.err().map(|e| message(&e));
+    let account = send::check_account(hc.kernel, hc.ctx, hc.tx, id(doc, "email_account")).await.err().map(|e| message(&e));
     let links = Links {
         base: match &base {
             Some(url) => url.clone(),

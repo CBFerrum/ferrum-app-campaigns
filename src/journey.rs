@@ -202,7 +202,7 @@ impl DocHook for JourneyHook {
                 let steps = rows(doc, "steps");
                 if steps.iter().any(|r| s(r, "step_type") == Some("Send Email")) {
                     util::site_base(hc.tx, tenant).await?.ok_or_else(send::public_url_missing)?;
-                    send::check_account(hc.kernel, hc.tx, tenant, id(doc, "email_account")).await?;
+                    send::check_account(hc.kernel, hc.ctx, hc.tx, id(doc, "email_account")).await?;
                 }
                 for r in steps.iter().filter(|r| s(r, "step_type") == Some("Send Message")) {
                     let reach = Reach::of(hc.tx, tenant, id(r, "topic")).await?;
@@ -729,14 +729,16 @@ async fn advance(k: &Kernel, sys: &Ctx, enrollment: Uuid, cache: &Cache) -> Resu
                 if let Some((_, raw)) = &started_by {
                     extra.insert("record".into(), raw.clone());
                 }
+                let domain = crate::deliverability::domain_of(k, sys, &mut tx, id(jdoc, "email_account")).await?;
                 match campaign::hand_over(k, sys, &mut tx, id(jdoc, "email_account"), &email, &d, &view, &extra, recipient, links, contact_id, reach.purpose())
                     .await
                 {
                     Ok(Handover::Queued(comm)) => {
-                        sqlx::query("update e_campaign_recipient set communication = $3 where tenant_id = $1 and id = $2")
+                        sqlx::query("update e_campaign_recipient set communication = $3, sending_domain = $4 where tenant_id = $1 and id = $2")
                             .bind(tenant)
                             .bind(recipient)
                             .bind(comm)
+                            .bind(&domain)
                             .execute(&mut *tx)
                             .await?;
                         log(&mut tx, tenant, journey, enrollment, here, "sent").await?;

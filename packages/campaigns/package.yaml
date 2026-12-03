@@ -1,8 +1,14 @@
 package: campaigns
-version: 0.1.2
+version: 0.1.3
 label: Campaigns
 description: Email marketing - contacts with consent, segments, campaigns with A/B tests, automated journeys, open and click tracking, bounces, suppression list and double opt-in signup forms.
 depends: [core, comms]
+
+# Mail's operations Campaigns calls through the platform's gate (src/send.rs), at the versions it was built for.
+uses:
+  - {capability: comms.communication.create, version: ">=0.13.5, <1"}
+  - {capability: comms.email_account.sender, version: ">=0.14.0, <1"}
+  - {capability: comms.email_account.list, version: ">=0.14.0, <1"}
 
 modules:
   - name: marketing

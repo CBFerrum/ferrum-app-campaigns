@@ -225,14 +225,14 @@ impl DocHook for CampaignHook {
             return channels::check_template(hc.tx, hc.ctx, s(doc, "message_template").unwrap_or_default(), channel, reach.operational).await;
         }
         let base = util::site_base(hc.tx, tenant).await?.ok_or_else(send::public_url_missing)?;
-        send::check_account(hc.kernel, hc.tx, tenant, id(doc, "email_account")).await?;
+        send::check_account(hc.kernel, hc.ctx, hc.tx, id(doc, "email_account")).await?;
         for r in rows(doc, "audience") {
             if let Some(seg) = id(&r, "segment") {
                 segment::load(hc.kernel, hc.ctx, hc.tx, seg).await?;
             }
         }
         if !Reach::of(hc.tx, tenant, id(doc, "topic")).await?.operational {
-            deliverability::gate(hc.tx, tenant, doc).await?;
+            deliverability::gate(hc.kernel, hc.ctx, hc.tx, doc).await?;
         }
         // Every variant must render for a stand-in contact (runtime errors, fuel).
         let links = Links { base, key: vec![0; 32], track_opens: true, tracked: Some(HashMap::new()), postal_address: None };
@@ -374,7 +374,7 @@ async fn send_copies(hc: &mut HookCtx<'_>, doc: &Doc, params: &Value, addresses:
     }
     let (contact, variant) = preview_inputs(hc, doc, params).await?;
     let tenant = hc.ctx.tenant;
-    send::check_account(hc.kernel, hc.tx, tenant, id(doc, "email_account")).await?;
+    send::check_account(hc.kernel, hc.ctx, hc.tx, id(doc, "email_account")).await?;
     let base = match util::site_base(hc.tx, tenant).await? {
         Some(b) => b,
         None => util::site_path(hc.tx, tenant).await?,
@@ -397,8 +397,11 @@ async fn send_copies(hc: &mut HookCtx<'_>, doc: &Doc, params: &Value, addresses:
     // A seed copy goes as the campaign's mail goes, its unsubscribe headers too.
     let kind = if test { send::Kind::Transactional } else { send::Kind::Bulk(Purpose::Marketing) };
     for to in addresses {
-        let c = send::compose(&d, &contact, &extra(doc), Uuid::now_v7(), &links)?;
-        sent.push(send::queue(hc.kernel, &author, hc.tx, id(doc, "email_account"), to, &c, ("EmailCampaign", campaign), kind).await?);
+        // A new stand-in id per press: a press is the person's decision, and the key keeps one press's retry to one mail.
+        let stand_in = Uuid::now_v7();
+        let c = send::compose(&d, &contact, &extra(doc), stand_in, &links)?;
+        let key = format!("campaign:{stand_in}");
+        sent.push(send::queue(hc.kernel, &author, hc.tx, id(doc, "email_account"), to, &c, ("EmailCampaign", campaign), kind, &key).await?);
     }
     Ok(json!({"sent": sent.len(), "communications": sent}))
 }
@@ -651,7 +654,7 @@ pub async fn send_batch(k: &Kernel, sys: &Ctx, campaign: Uuid, links: Option<&Li
     let mut room = if channel == Channel::Email { send::hourly_room(&mut tx, tenant).await? } else { channels::room(&mut tx, tenant).await? }.min(BATCH);
     // A new sending domain warms up: what is left of its day.
     if channel == Channel::Email
-        && let Some(left) = deliverability::warmup_room(&mut tx, sys, id(&doc, "email_account")).await?
+        && let Some(left) = deliverability::warmup_room(k, &mut tx, sys, id(&doc, "email_account")).await?
     {
         room = room.min(left);
     }
@@ -724,6 +727,8 @@ pub async fn send_batch(k: &Kernel, sys: &Ctx, campaign: Uuid, links: Option<&Li
         return Ok(queued);
     };
     let account = id(&doc, "email_account");
+    // The domain of the sending account, asked once for this round and kept on each handed-over recipient (the warm-up count).
+    let domain = deliverability::domain_of(k, sys, &mut tx, account).await?;
     let extra = extra(&doc);
     // Promotional mail past a person's cap is left out; the budget lock held since the top of this batch makes the count final.
     let over = match send::frequency(&mut tx, tenant).await? {
@@ -745,10 +750,11 @@ pub async fn send_batch(k: &Kernel, sys: &Ctx, campaign: Uuid, links: Option<&Li
         };
         match outcome {
             Ok(Handover::Queued(comm)) => {
-                sqlx::query("update e_campaign_recipient set communication = $3 where tenant_id = $1 and id = $2")
+                sqlx::query("update e_campaign_recipient set communication = $3, sending_domain = $4 where tenant_id = $1 and id = $2")
                     .bind(tenant)
                     .bind(recipient)
                     .bind(comm)
+                    .bind(&domain)
                     .execute(&mut *tx)
                     .await?;
                 queued += 1;
@@ -789,13 +795,25 @@ pub async fn hand_over(
     }
     let composed: Composed = send::compose(d, contact, extra, recipient, links)?;
     sqlx::query("savepoint campaigns_recipient").execute(&mut **tx).await?;
-    match send::queue(k, sys, tx, account, email, &composed, ("MarketingContact", contact_id), send::Kind::Bulk(purpose)).await {
+    let key = format!("campaign:{recipient}");
+    match send::queue(k, sys, tx, account, email, &composed, ("MarketingContact", contact_id), send::Kind::Bulk(purpose), &key).await {
         Ok(comm) => {
             sqlx::query("release savepoint campaigns_recipient").execute(&mut **tx).await?;
             Ok(Handover::Queued(comm))
         }
         Err(e) => {
             sqlx::query("rollback to savepoint campaigns_recipient").execute(&mut **tx).await?;
+            // The same key with other content: the mail exists already (made on an earlier round); it is the recipient's.
+            if e.code() == "input_changed"
+                && let Some(made) = sqlx::query_scalar::<_, Option<Uuid>>("select communication from e_campaign_recipient where tenant_id = $1 and id = $2")
+                    .bind(sys.tenant)
+                    .bind(recipient)
+                    .fetch_optional(&mut **tx)
+                    .await?
+                    .flatten()
+            {
+                return Ok(Handover::Queued(made));
+            }
             Err(e)
         }
     }

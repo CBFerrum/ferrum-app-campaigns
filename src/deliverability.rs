@@ -6,7 +6,7 @@
 use crate::util::{self, id, s, values};
 use async_trait::async_trait;
 use chrono::NaiveDate;
-use ferrum_kernel::{Ctx, Doc, DocHook, Error, HookCtx, Result, SiteRequest, Tx};
+use ferrum_kernel::{Ctx, Doc, DocHook, Error, HookCtx, Kernel, Result, SiteRequest, Tx};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
@@ -29,24 +29,17 @@ pub fn warmup_limit(start: NaiveDate, first: i64, growth: i64, days: i64, day: N
     Some(limit)
 }
 
-/// The domain of the account a campaign sends from (its own, else the workspace's default outgoing account).
-pub async fn domain_of(tx: &mut Tx, tenant: Uuid, account: Option<Uuid>) -> Result<Option<String>> {
-    let address: Option<String> = match account {
-        Some(a) => sqlx::query_scalar("select email_address from e_email_account where tenant_id = $1 and id = $2").bind(tenant).bind(a).fetch_optional(&mut **tx).await?,
-        None => sqlx::query_scalar(
-            "select email_address from e_email_account where tenant_id = $1 and enable_outgoing and default_outgoing and company is null order by created_at limit 1",
-        )
-        .bind(tenant)
-        .fetch_optional(&mut **tx)
-        .await?,
-    };
+/// The domain of the account a campaign sends from (its own, else the workspace's default outgoing account), as Mail
+/// describes the account.
+pub async fn domain_of(k: &Kernel, ctx: &Ctx, tx: &mut Tx, account: Option<Uuid>) -> Result<Option<String>> {
+    let address = crate::send::sender(k, ctx, tx, account).await?.map(|s| s.address);
     Ok(address.and_then(|a| a.rsplit_once('@').map(|(_, d)| d.trim().to_lowercase())).filter(|d| !d.is_empty()))
 }
 
 /// How many more emails a campaign from `account` may hand over today under its domain's warm-up (`None`: no limit).
 /// Counted over every campaign and journey email sent from that domain today, in the workspace's day.
-pub async fn warmup_room(tx: &mut Tx, ctx: &Ctx, account: Option<Uuid>) -> Result<Option<i64>> {
-    let Some(domain) = domain_of(tx, ctx.tenant, account).await? else { return Ok(None) };
+pub async fn warmup_room(k: &Kernel, tx: &mut Tx, ctx: &Ctx, account: Option<Uuid>) -> Result<Option<i64>> {
+    let Some(domain) = domain_of(k, ctx, tx, account).await? else { return Ok(None) };
     let row: Option<(Option<NaiveDate>, Option<i64>, Option<i64>, Option<i64>)> =
         sqlx::query_as("select warmup_start, warmup_first_day, warmup_growth_percent, warmup_days from e_sending_domain where tenant_id = $1 and domain = $2")
             .bind(ctx.tenant)
@@ -57,12 +50,8 @@ pub async fn warmup_room(tx: &mut Tx, ctx: &Ctx, account: Option<Uuid>) -> Resul
     let today = ctx.today();
     let Some(limit) = warmup_limit(start, first.unwrap_or(50), growth.unwrap_or(50), days.unwrap_or(30), today) else { return Ok(None) };
     let used: i64 = sqlx::query_scalar(
-        "select count(*) from e_campaign_recipient r left join e_email_campaign c on c.tenant_id = r.tenant_id and c.id = r.campaign \
-         left join e_marketing_journey j on j.tenant_id = r.tenant_id and j.id = r.journey \
-         left join e_email_account a on a.tenant_id = r.tenant_id and a.id = coalesce(c.email_account, j.email_account) \
-         where r.tenant_id = $1 and r.communication is not null and (r.queued_at at time zone $3)::date = $4 \
-         and lower(split_part(coalesce(a.email_address, (select d.email_address from e_email_account d where d.tenant_id = r.tenant_id and d.enable_outgoing \
-             and d.default_outgoing and d.company is null order by d.created_at limit 1)), '@', 2)) = $2",
+        "select count(*) from e_campaign_recipient r where r.tenant_id = $1 and r.communication is not null \
+         and (r.queued_at at time zone $3)::date = $4 and r.sending_domain = $2",
     )
     .bind(ctx.tenant)
     .bind(&domain)
@@ -75,8 +64,9 @@ pub async fn warmup_room(tx: &mut Tx, ctx: &Ctx, account: Option<Uuid>) -> Resul
 
 /// Refuses a promotional email campaign from a domain whose check failed, unless an administrator overrode it with a
 /// reason. A domain never checked (or without a record) is not refused: existing workspaces keep sending.
-pub async fn gate(tx: &mut Tx, tenant: Uuid, doc: &Doc) -> Result<()> {
-    let Some(domain) = domain_of(tx, tenant, id(doc, "email_account")).await? else { return Ok(()) };
+pub async fn gate(k: &Kernel, ctx: &Ctx, tx: &mut Tx, doc: &Doc) -> Result<()> {
+    let tenant = ctx.tenant;
+    let Some(domain) = domain_of(k, ctx, tx, id(doc, "email_account")).await? else { return Ok(()) };
     let status: Option<Option<String>> = sqlx::query_scalar("select check_status from e_sending_domain where tenant_id = $1 and domain = $2")
         .bind(tenant)
         .bind(&domain)

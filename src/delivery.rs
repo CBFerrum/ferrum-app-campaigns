@@ -9,8 +9,9 @@
 use crate::contact;
 use crate::util::{self, values};
 use async_trait::async_trait;
-use ferrum_kernel::{Ctx, Doc, DocHook, Error, HookCtx, Kernel, Result, Tx};
-use serde_json::json;
+use ferrum_kernel::outbox::{self, Event};
+use ferrum_kernel::{Ctx, Doc, DocHook, Error, EventSink, HookCtx, Kernel, Result, Tx};
+use serde_json::{Value, json};
 use uuid::Uuid;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,34 +43,79 @@ pub fn mailbox_unknown(error: &str) -> bool {
     ["5.1.1", "5.1.10", "5.1.0"].iter().any(|code| e.contains(code)) || (e.contains("550") && (e.contains("no such user") || e.contains("user unknown")))
 }
 
-/// Queued recipients whose email the Mail app has sent or given up on; a hand-over rejected for
-/// an unknown mailbox is a hard bounce. Emails deleted before sending fail after a day.
+/// Emails deleted before they were sent fail after a day. What became of every other queued email arrives as Mail's
+/// event (`MailSettled`), never by reading Mail's records.
 pub async fn sync(k: &Kernel, sys: &Ctx) -> Result<usize> {
     let tenant = sys.tenant;
     let mut tx = k.db.tenant_tx(tenant).await?;
-    let done: Vec<(Uuid, String, String, Option<String>)> = sqlx::query_as(
-        "update e_campaign_recipient r set status = case when c.status = 'Sent' then 'Sent' else 'Failed' end, sent_at = c.sent_at, \
-         error = case when c.status = 'Failed' then c.error end, version = r.version + 1, updated_at = now() \
-         from e_communication c where r.tenant_id = $1 and r.status = 'Queued' and c.tenant_id = r.tenant_id and c.id = r.communication \
-         and c.status in ('Sent', 'Failed') returning r.id, r.email, r.status, r.error",
-    )
-    .bind(tenant)
-    .fetch_all(&mut *tx)
-    .await?;
-    sqlx::query(
+    let gone = sqlx::query(
         "update e_campaign_recipient set status = 'Failed', error = 'the email was deleted before it was sent', version = version + 1, updated_at = now() \
          where tenant_id = $1 and status = 'Queued' and communication is null and message_send is null and queued_at < now() - interval '1 day'",
     )
     .bind(tenant)
     .execute(&mut *tx)
-    .await?;
-    for (recipient, email, status, error) in &done {
-        if status == "Failed" && error.as_deref().is_some_and(mailbox_unknown) {
-            apply(k, sys, &mut tx, email, Some(*recipient), Kind::Hard, "rejected by the receiving server").await?;
+    .await?
+    .rows_affected();
+    tx.commit().await?;
+    Ok(gone as usize)
+}
+
+/// Mail's event that an outgoing email settled (`comms.mail_settled`: sent, failed or withheld): the recipient whose
+/// email it was moves once, and a hand-over rejected for an unknown mailbox is a hard bounce.
+pub struct MailSettled;
+
+#[async_trait]
+impl EventSink for MailSettled {
+    async fn on_event(&self, k: &Kernel, ev: &Event) -> Result<()> {
+        if ev.topic != "comms.mail_settled" {
+            return Ok(());
         }
+        let schema = k.registry.schema(ev.tenant_id).await?;
+        if !schema.packages.iter().any(|p| p == util::PACKAGE) {
+            return Ok(());
+        }
+        settle(k, &Ctx::system(ev.tenant_id, schema), ev.id, &ev.payload).await
+    }
+}
+
+/// One `comms.mail_settled` event's share: the recipient whose email it was moves once (the event's id is claimed in the
+/// same transaction). Public for the test that delivers the event again.
+pub async fn settle(k: &Kernel, sys: &Ctx, event: i64, p: &Value) -> Result<()> {
+    let tenant = sys.tenant;
+    let (Some(communication), Some(status)) =
+        (p.get("communication").and_then(Value::as_str).and_then(|c| c.parse::<Uuid>().ok()), p.get("status").and_then(Value::as_str))
+    else {
+        return Ok(());
+    };
+    let text = |f: &str| p.get(f).and_then(Value::as_str).map(str::to_string);
+    let (error, message_id) = (text("error").map(|e| util::cut(&e, 500)), text("message_id").map(|m| m.trim().trim_matches(['<', '>']).to_string()));
+    let mut tx = k.db.tenant_tx(tenant).await?;
+    if !outbox::first_time(&mut tx, tenant, "campaigns.mail_settled", event).await? {
+        return Ok(());
+    }
+    let row: Option<(Uuid, String, String, Option<String>)> = sqlx::query_as(
+        "update e_campaign_recipient set status = case $3 when 'Sent' then 'Sent' when 'Failed' then 'Failed' else 'Skipped' end, \
+         sent_at = case when $3 = 'Sent' then $4 end, error = case when $3 = 'Failed' then $5 end, \
+         skip_reason = case when $3 = 'Withheld' then 'Mail withheld it: consent withdrawn or processing restricted' end, \
+         message_id = $6, version = version + 1, updated_at = now() \
+         where tenant_id = $1 and communication = $2 and status = 'Queued' returning id, email, status, error",
+    )
+    .bind(tenant)
+    .bind(communication)
+    .bind(status)
+    .bind(util::now())
+    .bind(&error)
+    .bind(&message_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if let Some((recipient, email, status, error)) = row
+        && status == "Failed"
+        && error.as_deref().is_some_and(mailbox_unknown)
+    {
+        apply(k, sys, &mut tx, &email, Some(recipient), Kind::Hard, "rejected by the receiving server").await?;
     }
     tx.commit().await?;
-    Ok(done.len())
+    Ok(())
 }
 
 /// Applies one bounce or complaint: to the recipient (when known), its contact and its address.

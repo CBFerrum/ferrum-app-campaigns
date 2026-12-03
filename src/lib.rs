@@ -15,6 +15,8 @@ mod contact;
 mod crm;
 mod deliverability;
 mod delivery;
+#[doc(hidden)]
+pub use delivery::settle as settle_mail;
 mod events;
 mod import;
 mod issue;
@@ -75,6 +77,7 @@ pub fn register(hooks: &mut HookRegistry) {
         .register("MarketingTopic", Arc::new(issue::TopicHook))
         .register("SendingDomain", Arc::new(deliverability::DomainHook))
         .add_event_sink(Arc::new(events::JourneySink))
+        .add_event_sink(Arc::new(delivery::MailSettled))
         .add_site(util::PACKAGE, site);
     hooks.add_personal_held(Arc::new(topics::Erased));
 }
@@ -139,6 +142,40 @@ async fn purge(k: &Kernel, tenant: Uuid) -> Result<usize> {
 
 #[cfg(test)]
 mod tests {
+    /// Mail's mails and accounts are reached through Mail's operations and events, never by reading its tables (this file
+    /// names them, so it is the one source left out).
+    #[test]
+    fn no_source_reads_mails_mail_or_account_tables() {
+        let sources = [
+            ("attribution", include_str!("attribution.rs")),
+            ("builder", include_str!("builder.rs")),
+            ("campaign", include_str!("campaign.rs")),
+            ("channels", include_str!("channels.rs")),
+            ("check", include_str!("check.rs")),
+            ("contact", include_str!("contact.rs")),
+            ("crm", include_str!("crm.rs")),
+            ("deliverability", include_str!("deliverability.rs")),
+            ("delivery", include_str!("delivery.rs")),
+            ("events", include_str!("events.rs")),
+            ("import", include_str!("import.rs")),
+            ("issue", include_str!("issue.rs")),
+            ("journey", include_str!("journey.rs")),
+            ("keys", include_str!("keys.rs")),
+            ("public", include_str!("public.rs")),
+            ("render", include_str!("render.rs")),
+            ("reports", include_str!("reports.rs")),
+            ("segment", include_str!("segment.rs")),
+            ("send", include_str!("send.rs")),
+            ("topics", include_str!("topics.rs")),
+            ("util", include_str!("util.rs")),
+        ];
+        for (name, text) in sources {
+            for table in ["e_communication", "e_email_account"] {
+                assert!(!text.contains(table), "src/{name}.rs reads {table}: ask Mail's operation or hear its event");
+            }
+        }
+    }
+
     #[test]
     fn shipped_connections_are_ones_the_platform_takes() {
         let package = super::packages().expect("app packages").into_iter().find(|p| p.name() == "campaigns").expect("the campaigns package");

@@ -153,14 +153,11 @@ async fn record_open(k: &Kernel, req: &SiteRequest, token: &str) -> Result<()> {
     let Some(rid) = util::open_token(&key, token, 1, |p| Some(format!("open:{}", parse_uuid(p[0])?))).and_then(|p| parse_uuid(p[0])) else { return Ok(()) };
     let mut tx = k.db.tenant_tx(req.tenant).await?;
     let Some((rid, contact, ..)) = recipient(&mut tx, req.tenant, rid).await? else { return Ok(()) };
-    let sent_at: Option<chrono::DateTime<Utc>> = sqlx::query_scalar(
-        "select coalesce(c.sent_at, r.sent_at) from e_campaign_recipient r left join e_communication c on c.tenant_id = r.tenant_id and c.id = r.communication \
-         where r.tenant_id = $1 and r.id = $2",
-    )
-    .bind(req.tenant)
-    .bind(rid)
-    .fetch_one(&mut *tx)
-    .await?;
+    let sent_at: Option<chrono::DateTime<Utc>> = sqlx::query_scalar("select r.sent_at from e_campaign_recipient r where r.tenant_id = $1 and r.id = $2")
+        .bind(req.tenant)
+        .bind(rid)
+        .fetch_one(&mut *tx)
+        .await?;
     let machine = machine_open(header(req, "user-agent"), sent_at.map(|t| (Utc::now() - t).num_seconds()));
     sqlx::query(
         "update e_campaign_recipient set open_count = open_count + case when $3 then 0 else 1 end, \
@@ -508,7 +505,8 @@ async fn subscribe(k: &Kernel, req: &SiteRequest, form: &str) -> Result<SiteResp
             html,
             unsubscribe: None,
         };
-        send::queue(k, &sys, &mut tx, id(&f, "email_account"), &email, &composed, ("MarketingContact", cid), send::Kind::Transactional).await?;
+        let key = format!("confirm:{cid}:{}", Uuid::now_v7());
+        send::queue(k, &sys, &mut tx, id(&f, "email_account"), &email, &composed, ("MarketingContact", cid), send::Kind::Transactional, &key).await?;
         k.set_values_tx(&sys, &mut tx, "MarketingContact", cid, values([("confirmation_sent_at", json!(util::ts(util::now())))])).await?;
     }
     sqlx::query("update e_subscription_form set submission_count = coalesce(submission_count, 0) + 1 where tenant_id = $1 and id = $2")
@@ -719,14 +717,11 @@ pub async fn find_recipient(
         }
     }
     if let Some(mid) = message_id.map(|m| m.trim().trim_matches(['<', '>'])).filter(|m| !m.is_empty()) {
-        let found = sqlx::query_as::<_, (Uuid, String)>(
-            "select r.id, r.email from e_campaign_recipient r join e_communication c on c.tenant_id = r.tenant_id and c.id = r.communication \
-             where r.tenant_id = $1 and c.message_id = $2",
-        )
-        .bind(tenant)
-        .bind(mid)
-        .fetch_optional(&mut **tx)
-        .await?;
+        let found = sqlx::query_as::<_, (Uuid, String)>("select id, email from e_campaign_recipient where tenant_id = $1 and message_id = $2")
+            .bind(tenant)
+            .bind(mid)
+            .fetch_optional(&mut **tx)
+            .await?;
         if found.is_some() {
             return Ok(found);
         }

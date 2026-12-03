@@ -6,6 +6,7 @@
 use crate::render::{self, add_preheader, append_to_body, footer, pixel, rewrite_links};
 use crate::util::{self, simple, values};
 use chrono::{DateTime, Utc};
+use ferrum_kernel::capability::Invocation;
 use ferrum_kernel::retention::Purpose;
 use ferrum_kernel::{Ctx, Error, Kernel, Result, Tx};
 use regex::Regex;
@@ -210,12 +211,28 @@ pub enum Kind {
     Transactional,
 }
 
+/// Mail's operation that makes a mail (declared in the package's `uses`).
+pub(crate) const MAIL_CREATE: &str = "comms.communication.create";
+/// Mail's answers about a sending account (declared in the package's `uses`).
+const ACCOUNT_SENDER: &str = "comms.email_account.sender";
+const ACCOUNT_LIST: &str = "comms.email_account.list";
+
+/// Makes the email through Mail's operation, in the caller's transaction (Mail sends it after commit, never if the
+/// transaction rolls back), under `key`: a repeat of the same key answers the first mail's id.
 #[allow(clippy::too_many_arguments)]
-pub async fn queue(k: &Kernel, ctx: &Ctx, tx: &mut Tx, account: Option<Uuid>, to: &str, c: &Composed, reference: (&str, Uuid), kind: Kind) -> Result<Uuid> {
+pub async fn queue(
+    k: &Kernel,
+    ctx: &Ctx,
+    tx: &mut Tx,
+    account: Option<Uuid>,
+    to: &str,
+    c: &Composed,
+    reference: (&str, Uuid),
+    kind: Kind,
+    key: &str,
+) -> Result<Uuid> {
     let marketing = kind == Kind::Bulk(Purpose::Marketing);
-    let id = Uuid::now_v7();
-    let doc = values([
-        ("id", json!(id.to_string())),
+    let mut doc = values([
         ("channel", json!("Email")),
         ("direction", json!("Sent")),
         ("email_account", json!(account.map(|a| a.to_string()))),
@@ -226,13 +243,59 @@ pub async fn queue(k: &Kernel, ctx: &Ctx, tx: &mut Tx, account: Option<Uuid>, to
         ("reference_entity", json!(reference.0)),
         ("reference_id", json!(reference.1.to_string())),
         ("purpose", json!(if marketing { "Marketing" } else { "Transactional" })),
+        ("seen", json!(true)),
     ]);
-    let mut doc = doc;
     if let (Kind::Bulk(_), Some(url)) = (kind, &c.unsubscribe) {
         doc.insert("headers".into(), unsubscribe_headers(url));
     }
-    k.insert_tx(ctx, tx, "Communication", doc).await?;
-    Ok(id)
+    let ask = Invocation::new(MAIL_CREATE, json!({"values": doc})).key(key.to_string());
+    let answer = k.call_tx(&crate::keys::handle(k)?, &util::sys(ctx), tx, &ask).await?;
+    let made = answer.result.get("id").or_else(|| answer.result.get("record").and_then(|r| r.get("id")));
+    made.and_then(Value::as_str).and_then(|i| i.parse().ok()).ok_or_else(|| Error::internal("Mail made a mail without an id"))
+}
+
+/// The account Mail would send from, as Mail describes it.
+#[derive(Debug, Clone)]
+pub struct Sender {
+    pub account: Uuid,
+    pub address: String,
+    pub can_send: bool,
+    pub why_not: Option<String>,
+}
+
+/// The sending account of a campaign or journey (its own, else the workspace's default outgoing one), asked of Mail:
+/// none when the workspace has no account. Never reads Mail's tables.
+pub async fn sender(k: &Kernel, ctx: &Ctx, tx: &mut Tx, account: Option<Uuid>) -> Result<Option<Sender>> {
+    let sys = util::sys(ctx);
+    let handle = crate::keys::handle(k)?;
+    let account = match account {
+        Some(a) => a,
+        None => {
+            let list = Invocation::new(
+                ACCOUNT_LIST,
+                json!({"filter": {"enable_outgoing": true, "default_outgoing": true, "company": null}, "sort": "created_at asc", "limit": 1}),
+            );
+            let answer = k.call_tx(&handle, &sys, tx, &list).await?;
+            let rows = answer.result.get("rows").or_else(|| answer.result.get("records")).unwrap_or(&answer.result);
+            let first = rows.as_array().and_then(|r| r.first()).and_then(|r| r.get("id")).and_then(Value::as_str).and_then(|i| i.parse().ok());
+            match first {
+                Some(a) => a,
+                None => return Ok(None),
+            }
+        }
+    };
+    let ask = Invocation::new(ACCOUNT_SENDER, json!({"id": account.to_string()}));
+    let answer = match k.call_tx(&handle, &sys, tx, &ask).await {
+        Ok(a) => a.result,
+        Err(Error::NotFound(_)) => return Err(Error::field("email_account", "does not exist")),
+        Err(e) => return Err(e),
+    };
+    Ok(Some(Sender {
+        account,
+        address: answer.get("address").and_then(Value::as_str).unwrap_or_default().to_string(),
+        can_send: answer.get("can_send").and_then(Value::as_bool).unwrap_or(false),
+        why_not: answer.get("why_not").and_then(Value::as_str).map(str::to_string),
+    }))
 }
 
 /// Numbers the static links of `sources` for `owner` (a campaign or journey), keeping the
@@ -283,30 +346,12 @@ pub fn public_url_missing() -> Error {
     Error::invalid("set the Public URL in Communication Settings (Mail app) first: tracking and unsubscribe links must reach this server")
 }
 
-/// Whether the workspace can send: the account (or the default outgoing one, or the server's
-/// own mailer) is able to.
-pub async fn check_account(k: &Kernel, tx: &mut Tx, tenant: Uuid, account: Option<Uuid>) -> Result<()> {
-    let found: Option<(String, bool, Option<String>)> = match account {
-        Some(a) => sqlx::query_as("select account_name, enable_outgoing, smtp_host from e_email_account where tenant_id = $1 and id = $2")
-            .bind(tenant)
-            .bind(a)
-            .fetch_optional(&mut **tx)
-            .await?
-            .or(Some((String::new(), false, None))),
-        None => {
-            sqlx::query_as(
-                "select account_name, enable_outgoing, smtp_host from e_email_account where tenant_id = $1 and enable_outgoing and default_outgoing \
-                 and company is null order by created_at limit 1",
-            )
-            .bind(tenant)
-            .fetch_optional(&mut **tx)
-            .await?
-        }
-    };
-    match found {
-        Some((name, true, Some(_))) if !name.is_empty() => Ok(()),
-        Some((name, _, _)) if !name.is_empty() => Err(Error::field("email_account", format!("{name} does not send mail (no SMTP server or sending is off)"))),
-        Some(_) => Err(Error::field("email_account", "does not exist")),
+/// Whether the workspace can send: the account (or the default outgoing one, or the server's own mailer) is able to,
+/// as Mail says.
+pub async fn check_account(k: &Kernel, ctx: &Ctx, tx: &mut Tx, account: Option<Uuid>) -> Result<()> {
+    match sender(k, ctx, tx, account).await? {
+        Some(s) if s.can_send => Ok(()),
+        Some(s) => Err(Error::field("email_account", s.why_not.unwrap_or_else(|| "does not send mail".into()))),
         None if k.mailer.is_some() => Ok(()),
         None => Err(Error::field("email_account", "set up an outgoing email account in the Mail app first (or choose one)")),
     }

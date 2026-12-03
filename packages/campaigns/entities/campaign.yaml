@@ -176,6 +176,8 @@
        description: "Pending: waiting for its batch; Held: waiting for the A/B winner; Queued: handed to the Mail app; Sent: accepted by the mail server"}
     - {name: skip_reason, type: data, read_only: true}
     - {name: communication, type: link, to: Communication, on_delete: set_null, read_only: true}
+    - {name: message_id, type: data, max_length: 998, read_only: true, hidden: true, no_copy: true, index: true, description: "The Message-ID Mail gave the email, told when it was sent: a provider's notice names it"}
+    - {name: sending_domain, type: data, max_length: 255, read_only: true, hidden: true, no_copy: true, index: true, description: "The domain of the address it was sent from, kept for the warm-up count"}
     - {name: queued_at, type: datetime, read_only: true}
     - {name: send_after, type: datetime, read_only: true, description: "Not handed over before this moment (the campaign's send time for this person)"}
     - {name: sent_at, type: datetime, read_only: true, in_list: true}

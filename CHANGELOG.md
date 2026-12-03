@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.9.0
+
+Campaigns sends through Mail's operation and hears the outcome; it no longer reads Mail's mail or account tables. Needs Mail (`comms`) 0.14.0. Package `campaigns` 0.1.3 (two nullable hidden fields on a recipient, no backfill: a recipient Queued across the upgrade is settled by the event when its mail goes).
+
+- Each email is made by `comms.communication.create` under the key `campaign:{recipient}`; a repeat answers the first mail.
+- The sending account and whether it can send come from `comms.email_account.sender` (and `comms.email_account.list` for the default account).
+- A recipient moves to Sent, Failed or Skipped when Mail says its mail settled (`comms.mail_settled`), once; a bounce notice finds its recipient by the stored Message-ID; the warm-up count uses the sending domain stored on the recipient.
+
 ## 0.8.1
 
 The app now says what an agent's calls are (AG-4). A campaign and each of its recipient records are marked as mail that leaves the installation (submitting a campaign, creating a recipient); sending an issue, resuming a paused campaign, activating a journey, rotating the webhook secret, and changes to consent, suppression, topic subscriptions, sending limits and deliverability overrides stay a person's decision; stopping a campaign is destructive. The app's tables are listed as plain. Package `campaigns` 0.1.2. No code or database change.

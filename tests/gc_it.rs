@@ -19,7 +19,7 @@ fn gap_closing_items() {
 }
 
 async fn scenario() {
-    let (t, mgr, _smtp) = boot("FERRUM_CAMPAIGNS_GC_TEST_DATABASE_URL", "ferrum_campaigns_gc_test").await;
+    let (t, mgr, smtp) = boot("FERRUM_CAMPAIGNS_GC_TEST_DATABASE_URL", "ferrum_campaigns_gc_test").await;
     for (email, first) in [("asha@x.test", "Asha"), ("ben@x.test", "Ben")] {
         t.insert(&mgr, "MarketingContact", json!({"email": email, "first_name": first})).await;
     }
@@ -28,7 +28,8 @@ async fn scenario() {
     frequency_cap(&t, &mgr).await;
     pause_and_resume(&t, &mgr).await;
     send_time(&t, &mgr).await;
-    provider_notices(&t, &mgr).await;
+    let known = mail_through_mail(&t, &mgr, smtp).await;
+    provider_notices(&t, &mgr, &known).await;
     designs(&t, &mgr).await;
     one_issue(&t, &mgr).await;
     the_funnel_says_who_is_in_each_step(&t, &mgr).await;
@@ -548,8 +549,127 @@ async fn events(t: &T, email: &str) -> Vec<Doc> {
     t.list("DeliveryEvent", json!({"email": email})).await
 }
 
+/// campaigns-comms: Campaigns makes its mail through Mail's operation, asks Mail about the sending account and hears
+/// the outcome as Mail's event. Returns a recipient that was Sent, with the Message-ID Mail gave its email.
+async fn mail_through_mail(t: &T, mgr: &Ctx, smtp_port: u16) -> (Uuid, String) {
+    let sys = Ctx::system(t.tenant, t.admin.schema.clone());
+    let in_a = at_domain(t, mgr, "ma.test").await;
+    people(t, mgr, "ma.test", 2).await;
+    // a_campaign_mail_is_made_once_by_mails_create
+    let (a, to) = t.send(mgr, campaign("Mail A", &in_a)).await;
+    assert_eq!(to, ["p00@ma.test", "p01@ma.test"]);
+    let made = |a: Uuid| {
+        let t = t;
+        async move {
+            let rows = t.list("CampaignRecipient", json!({"campaign": a.to_string()})).await;
+            let mut ids: Vec<Uuid> = rows.iter().filter_map(|r| r["communication"].as_str().and_then(|c| c.parse().ok())).collect();
+            ids.sort();
+            ids
+        }
+    };
+    let first = made(a).await;
+    assert_eq!(first.len(), 2, "one mail per recipient");
+    let one = t.get("Communication", first[0]).await;
+    assert_eq!(one["purpose"], json!("Marketing"), "{one:?}");
+    assert!(one["headers"].to_string().contains("List-Unsubscribe"), "{one:?}");
+    // the same recipient handed over again (its claim undone) is given the same mail, and no second one is made
+    let r0 = t.recipient_of(a, "p00@ma.test").await;
+    let was = t.get("CampaignRecipient", r0).await["communication"].clone();
+    t.exec("update e_campaign_recipient set status = 'Pending', communication = null, queued_at = null where tenant_id = $1 and id = $2", Some(r0)).await;
+    t.maint().await;
+    assert_eq!(t.get("CampaignRecipient", r0).await["communication"], was, "the key campaign:{{recipient}} answers the first mail");
+    assert_eq!(made(a).await, first, "still two mails");
+    // a_settled_mail_moves_its_recipient_once: Mail sends, and its event moves each recipient
+    t.drain().await;
+    jobs(t).await;
+    t.drain().await;
+    for email in ["p00@ma.test", "p01@ma.test"] {
+        let r = t.get("CampaignRecipient", t.recipient_of(a, email).await).await;
+        assert_eq!(r["status"], json!("Sent"), "{r:?}");
+        assert!(r["sent_at"].is_string(), "{r:?}");
+    }
+    let mid: Option<String> = t.scalar("select message_id from e_campaign_recipient where tenant_id = $1 and id = $2", Some(r0)).await;
+    let mid = mid.expect("the Message-ID Mail gave the email");
+    // a mail that never reaches Sent here: two recipients queued, their events delivered by hand
+    people(t, mgr, "mb.test", 2).await;
+    let b2 = {
+        let aud = at_domain(t, mgr, "mb.test").await;
+        let c = uid(&t.insert(mgr, "EmailCampaign", campaign("Mail B", &aud)).await);
+        t.k.submit(mgr, "EmailCampaign", c, None).await.expect("submitted");
+        t.maint().await;
+        c
+    };
+    let settle = |communication: Uuid, status: &str, error: Option<&str>, event: i64| {
+        let sys = sys.clone();
+        let k = t.k.clone();
+        let payload = json!({"communication": communication.to_string(), "status": status, "message_id": "<m@x>", "error": error, "reference_entity": null, "reference_id": null});
+        async move { ferrum_app_campaigns::settle_mail(&k, &sys, event, &payload).await.expect("settled") }
+    };
+    let queued = |c: Uuid, email: &str| {
+        let email = email.to_string();
+        async move { t.list("CampaignRecipient", json!({"campaign": c.to_string(), "email": email})).await.remove(0) }
+    };
+    let (rb0, rb1) = (queued(b2, "p00@mb.test").await, queued(b2, "p01@mb.test").await);
+    assert_eq!((rb0["status"].clone(), rb1["status"].clone()), (json!("Queued"), json!("Queued")), "{rb0:?}");
+    let (comm0, comm1) = (rb0["communication"].as_str().unwrap().parse::<Uuid>().unwrap(), rb1["communication"].as_str().unwrap().parse::<Uuid>().unwrap());
+    settle(comm0, "Failed", Some("550 5.1.1 user unknown"), 9_100_001).await;
+    let v1 = queued(b2, "p00@mb.test").await;
+    assert_eq!((v1["status"].clone(), v1["error"].clone()), (json!("Failed"), json!("550 5.1.1 user unknown")), "{v1:?}");
+    settle(comm0, "Failed", Some("550 5.1.1 user unknown"), 9_100_001).await;
+    assert_eq!(queued(b2, "p00@mb.test").await["version"], v1["version"], "the same event again changes nothing");
+    assert_eq!(t.contact("p00@mb.test").await["consent_status"], json!("Bounced"), "an unknown mailbox is a hard bounce");
+    let sup: i64 = t.scalar("select count(*) from e_email_suppression where tenant_id = $1 and email = 'p00@mb.test' and $2::uuid is null", None).await;
+    assert_eq!(sup, 1);
+    // a mail Mail withheld is Skipped, with why
+    settle(comm1, "Withheld", None, 9_100_002).await;
+    let w = queued(b2, "p01@mb.test").await;
+    assert_eq!(w["status"], json!("Skipped"), "{w:?}");
+    assert_eq!(w["skip_reason"], json!("Mail withheld it: consent withdrawn or processing restricted"));
+    // an_account_that_cannot_send_refuses_the_campaign
+    let off = uid(&t
+        .insert(
+            &t.admin,
+            "EmailAccount",
+            json!({"account_name": "Off", "email_address": "off@off.test", "smtp_host": "127.0.0.1", "smtp_port": smtp_port, "smtp_security": "None", "enable_outgoing": false}),
+        )
+        .await);
+    let c = uid(&t.insert(mgr, "EmailCampaign", json!({"campaign_name": "Off", "subject": "Hi", "content": "<p>Hi</p>", "email_account": off.to_string(), "audience": at_domain(t, mgr, "ma.test").await})).await);
+    let refusal = format!("{:?}", t.k.submit(mgr, "EmailCampaign", c, None).await.expect_err("an account that cannot send"));
+    assert!(refusal.contains("email_account"), "{refusal}");
+    // with no account named and no default one: the old words
+    let marketing = uid(&t.list("EmailAccount", json!({"account_name": "Marketing"})).await[0]);
+    t.update(&t.admin, "EmailAccount", marketing, json!({"default_outgoing": false})).await;
+    let c2 = uid(&t
+        .insert(mgr, "EmailCampaign", json!({"campaign_name": "None", "subject": "Hi", "content": "<p>Hi</p>", "audience": at_domain(t, mgr, "ma.test").await}))
+        .await);
+    let refusal = format!("{:?}", t.k.submit(mgr, "EmailCampaign", c2, None).await.expect_err("no account"));
+    assert!(refusal.contains("set up an outgoing email account"), "{refusal}");
+    t.update(&t.admin, "EmailAccount", marketing, json!({"default_outgoing": true})).await;
+    // warm_up_counts_by_the_stored_domain: two a day, three people
+    let warm = uid(&t
+        .insert(
+            &t.admin,
+            "EmailAccount",
+            json!({"account_name": "Warm", "email_address": "hello@warm.test", "smtp_host": "127.0.0.1", "smtp_port": smtp_port, "smtp_security": "None"}),
+        )
+        .await);
+    t.insert(mgr, "SendingDomain", json!({"domain": "warm.test", "warmup_start": chrono::Utc::now().date_naive().to_string(), "warmup_first_day": 2, "warmup_growth_percent": 100, "warmup_days": 10})).await;
+    people(t, mgr, "wm.test", 3).await;
+    let aud = at_domain(t, mgr, "wm.test").await;
+    let (w, _) =
+        t.send(mgr, json!({"campaign_name": "Warm", "subject": "Hi", "content": "<p>Hi</p>", "email_account": warm.to_string(), "audience": aud})).await;
+    let rows = t.list("CampaignRecipient", json!({"campaign": w.to_string()})).await;
+    let handed: Vec<&Doc> = rows.iter().filter(|r| !r["communication"].is_null()).collect();
+    assert_eq!((handed.len(), rows.len()), (2, 3), "two went, the third waits for tomorrow");
+    for r in handed {
+        let d: Option<String> = t.scalar("select sending_domain from e_campaign_recipient where tenant_id = $1 and id = $2", Some(uid(r))).await;
+        assert_eq!(d.as_deref(), Some("warm.test"));
+    }
+    (r0, mid)
+}
+
 /// campaigns-4: a provider's notices arrive through a connection described as data, once, and are applied once.
-async fn provider_notices(t: &T, mgr: &Ctx) {
+async fn provider_notices(t: &T, mgr: &Ctx, known: &(Uuid, String)) {
     const AUTH: &str = "Basic dXNlcjpwYXNzd29yZC0x";
     let conn = take_up(t, "postmark_bounces", AUTH).await;
     let ok = headers(&[("authorization", AUTH)]);
@@ -611,6 +731,13 @@ async fn provider_notices(t: &T, mgr: &Ctx) {
     b.unwrap();
     jobs(t).await;
     assert_eq!(events(t, "race@x.test").await.len(), 1);
+    // a_notice_finds_its_recipient_by_message_id: the notice names another address, only the Message-ID Mail gave the email finds it
+    let (mailed_to, message_id) = known;
+    let by_id = json!({"RecordType": "Bounce", "ID": 60, "Type": "SoftBounce", "MessageID": message_id, "Email": "unrelated@x.test", "Description": "Mailbox full",
+                       "BouncedAt": "2026-11-20T10:00:00Z"});
+    post(by_id.to_string()).await.expect("accepted");
+    jobs(t).await;
+    assert_eq!(t.get("CampaignRecipient", *mailed_to).await["bounce_type"], json!("Soft"), "found by the stored Message-ID");
     // a_wrong_secret_is_refused_like_any_other
     let bad =
         t.k.connection_inbound(conn, &headers(&[("authorization", "Basic wrong")]), &none, notice("HardBounce", 31, "no@x.test", "x").as_bytes())
